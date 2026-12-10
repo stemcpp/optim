@@ -21,17 +21,46 @@ if(NOT TARGET keel::keel)
     FetchContent_Declare(
         keel
         GIT_REPOSITORY https://github.com/keelcpp/keel.git
-        GIT_TAG        4d7151744f7963edfaf5bb50a701efac344f769e
+        GIT_TAG        2714eebb64c58fbcd5ca1da3249ca150557042a1
     )
     FetchContent_MakeAvailable(keel)
 endif()
 
+if(NOT TARGET keel::linalg)
+    find_package(keel_linalg QUIET CONFIG)
+    if(TARGET keel::keel_linalg AND NOT TARGET keel::linalg)
+        add_library(keel::linalg ALIAS keel::keel_linalg)
+    endif()
+endif()
+if(NOT TARGET keel::linalg)
+    include(FetchContent)
+    set(KEEL_LINALG_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    if(STEM_OPTIM_NO_EXCEPTIONS_RTTI)
+        set(KEEL_LINALG_NO_EXCEPTIONS_RTTI ON CACHE BOOL "" FORCE)
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../linalg/CMakeLists.txt" AND NOT DEFINED FETCHCONTENT_SOURCE_DIR_KEEL_LINALG)
+        set(FETCHCONTENT_SOURCE_DIR_KEEL_LINALG "${CMAKE_CURRENT_SOURCE_DIR}/../linalg" CACHE PATH "Local keel_linalg checkout")
+    elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../keelcpp/linalg/CMakeLists.txt" AND NOT DEFINED FETCHCONTENT_SOURCE_DIR_KEEL_LINALG)
+        set(FETCHCONTENT_SOURCE_DIR_KEEL_LINALG "${CMAKE_CURRENT_SOURCE_DIR}/../../keelcpp/linalg" CACHE PATH "Local keel_linalg checkout")
+    endif()
+    FetchContent_Declare(
+        keel_linalg
+        GIT_REPOSITORY https://github.com/keelcpp/linalg.git
+        GIT_TAG        e43a2b6e949b793b1fb51ea3137d759abbcdb0fc
+    )
+    FetchContent_MakeAvailable(keel_linalg)
+endif()
+
 add_library(stem_optim STATIC
     src/optim.cpp
+    src/optim_constrained.cpp
 )
 add_library(stem::optim ALIAS stem_optim)
 
-target_link_libraries(stem_optim PUBLIC keel::keel)
+target_link_libraries(stem_optim
+    PUBLIC keel::keel
+    PRIVATE keel::linalg
+)
 
 target_compile_features(stem_optim PUBLIC cxx_std_20)
 set_target_properties(stem_optim PROPERTIES
