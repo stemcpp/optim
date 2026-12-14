@@ -289,6 +289,31 @@ void test_quadprog() {
     check(r_inf.value().exitflag == -2, "quadprog infeasible exitflag == -2");
 }
 
+void test_lsqlin_weakly_active_bound() {
+    // Strictly convex lsqlin with weakly active upper bound x[0] == 2 (lam_ub[0] == 0).
+    // Exact unique KKT optimum: x* = [2.0, 0.0, -0.5], residual norm^2 = 2.5.
+    const keel::f64 C_data[12] = {
+        2.0, 1.0, 0.0, 1.0,   // col 0
+        1.0, 3.0, 1.0, -1.0,  // col 1
+        0.0, 1.0, 2.0, 1.0,   // col 2
+    };
+    const keel::f64 d_data[4] = {4.0, 2.0, -1.0, 3.0};
+    const keel::f64 Aeq_data[3] = {1.0, 1.0, 1.0};
+    const keel::f64 beq_data[1] = {1.5};
+    const keel::f64 lb_data[3] = {0.0, 0.0, -1.0};
+    const keel::f64 ub_data[3] = {2.0, 2.0, 2.0};
+
+    auto r = stem::optim::lsqlin(keel::MatRef<keel::f64>(C_data, 4, 3), d_data, {}, {},
+                                 keel::MatRef<keel::f64>(Aeq_data, 1, 3), beq_data,
+                                 lb_data, ub_data);
+    check(r.is_ok(), "lsqlin weakly-active-bound ok");
+    check(r.value().exitflag == 1, "lsqlin weakly-active-bound exitflag == 1");
+    check_near(r.value().x[0], 2.0, 1e-9, "lsqlin weakly-active x[0]");
+    check_near(r.value().x[1], 0.0, 1e-9, "lsqlin weakly-active x[1]");
+    check_near(r.value().x[2], -0.5, 1e-9, "lsqlin weakly-active x[2]");
+    check_near(r.value().resnorm, 2.5, 1e-9, "lsqlin weakly-active resnorm");
+}
+
 void test_linprog() {
     // 1) Standard 2D LP:
     // min -x0 - 2*x1 s.t. x0 + x1 <= 4, x0 + 3*x1 <= 6, x >= 0
@@ -427,6 +452,7 @@ int main(int argc, char** argv) {
     test_bfgs();
     test_levenberg_marquardt();
     test_quadprog();
+    test_lsqlin_weakly_active_bound();
     test_linprog();
     test_sqp();
     if (g_failures == 0) {
