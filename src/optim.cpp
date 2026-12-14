@@ -233,8 +233,10 @@ namespace {
             const f64* base = outside ? xr.data() : (sx.data() + n * n);
             for (usize j = 0; j < n; ++j) xc[j] = centroid[j] + kRho * (base[j] - centroid[j]);
             const f64 fxc = eval_at(xc.data());
-            const f64 fcompare = outside ? fxr : fv[n];
-            if (!is_nan(fxc) && (is_nan(fcompare) || fxc <= fcompare)) {
+            const bool accept_contract = outside
+                ? (!is_nan(fxc) && (is_nan(fxr) || fxc <= fxr))
+                : better_val(fxc, fv[n]);
+            if (accept_contract) {
                 for (usize j = 0; j < n; ++j) sx[n * n + j] = xc[j];
                 fv[n] = fxc;
             } else {
@@ -506,7 +508,12 @@ Result<VectorResult> bfgs(VectorFn fn, ArrayRef<f64> x0, const BfgsOptions& opts
     Array<f64> xp(n, salloc);
     Array<f64> xm(n, salloc);
     Array<f64> H(n * n, 0.0, salloc);
-    for (usize i = 0; i < n; ++i) H[i + i * n] = 1.0;
+    Array<f64> B(n * n, 0.0, salloc);
+    Array<f64> Bs(n, salloc);
+    for (usize i = 0; i < n; ++i) {
+        H[i + i * n] = 1.0;
+        B[i + i * n] = 1.0;
+    }
 
     usize fcount = 0;
     f64 fx = fn(x.as_ref());
@@ -521,7 +528,10 @@ Result<VectorResult> bfgs(VectorFn fn, ArrayRef<f64> x0, const BfgsOptions& opts
 
     auto set_identity = [&]() {
         for (usize j = 0; j < n; ++j) {
-            for (usize i = 0; i < n; ++i) H[i + j * n] = (i == j) ? 1.0 : 0.0;
+            for (usize i = 0; i < n; ++i) {
+                H[i + j * n] = (i == j) ? 1.0 : 0.0;
+                B[i + j * n] = (i == j) ? 1.0 : 0.0;
+            }
         }
     };
 
@@ -583,6 +593,20 @@ Result<VectorResult> bfgs(VectorFn fn, ArrayRef<f64> x0, const BfgsOptions& opts
                     H[j + i * n] = upd;
                 }
             }
+            KEEL_TRY(linalg::gemv(MatRef<f64>(B.as_ref(), n, n), linalg::MatrixTranspose::NoTrans,
+                                  s.as_ref(), 1.0, 0.0, Bs.as_mut_ref()));
+            KEEL_TRY_ASSIGN(const f64 sBs, linalg::dot(s.as_ref(), Bs.as_ref()));
+            if (sBs > 1e-12) {
+                const f64 inv_sBs = 1.0 / sBs;
+                for (usize j = 0; j < n; ++j) {
+                    for (usize i = j; i < n; ++i) {
+                        const f64 upd_b =
+                            B[i + j * n] - Bs[i] * Bs[j] * inv_sBs + y[i] * y[j] * rho;
+                        B[i + j * n] = upd_b;
+                        B[j + i * n] = upd_b;
+                    }
+                }
+            }
         }
 
         for (usize i = 0; i < n; ++i) {
@@ -600,27 +624,55 @@ Result<VectorResult> bfgs(VectorFn fn, ArrayRef<f64> x0, const BfgsOptions& opts
         }
     }
 
-    return VectorResult(keel::move(x), fx, iterations, fcount, exitflag);
+    VectorResult out(keel::move(x), fx, iterations, fcount, exitflag);
+    out.grad = Array<f64>::from(g.as_ref(), alloc);
+    out.hessian = Array<f64>::from(B.as_ref(), alloc);
+    return out;
 }
 
-Result<ResidualResult> levenberg_marquardt(ResidualFn fn, ArrayRef<f64> x0, const LmOptions& opts,
-                                           Allocator* alloc) {
-    if (fn.empty() || x0.empty() || !(opts.res_tol >= 0.0) || !is_finite(opts.res_tol) ||
-        !(opts.grad_tol >= 0.0) || !is_finite(opts.grad_tol) || !(opts.step_tol >= 0.0) ||
-        !is_finite(opts.step_tol) || !(opts.lambda0 > 0.0) || !is_finite(opts.lambda0) ||
-        opts.max_iter <= 0 || opts.max_tries <= 0 || !all_finite(x0)) {
+Result<ResidualResult> levenberg_marquardt_impl(ResidualFn fn, ArrayRef<f64> x0,
+                                                ArrayRef<f64> lb, ArrayRef<f64> ub,
+                                                bool has_bounds, const LmOptions& opts,
+                                                Allocator* alloc) {
+    if ((fn.empty() && opts.jac_fn.empty()) || x0.empty() || !(opts.res_tol >= 0.0) ||
+        !is_finite(opts.res_tol) || !(opts.grad_tol >= 0.0) || !is_finite(opts.grad_tol) ||
+        !(opts.step_tol >= 0.0) || !is_finite(opts.step_tol) || !(opts.lambda0 > 0.0) ||
+        !is_finite(opts.lambda0) || opts.max_iter <= 0 || opts.max_tries <= 0 ||
+        !all_finite(x0)) {
         return ErrorCode::InvalidArgument;
     }
 
     const usize n = x0.size();
+    if (!lb.empty() && lb.size() != n) return ErrorCode::InvalidArgument;
+    if (!ub.empty() && ub.size() != n) return ErrorCode::InvalidArgument;
+    for (usize j = 0; j < n; ++j) {
+        if (!lb.empty() && is_nan(lb[j])) return ErrorCode::InvalidArgument;
+        if (!ub.empty() && is_nan(ub[j])) return ErrorCode::InvalidArgument;
+        if (!lb.empty() && !ub.empty() && lb[j] > ub[j]) return ErrorCode::InvalidArgument;
+    }
+
     ArenaTemp scratch = get_scratch(alloc);
     Allocator* salloc = scratch.allocator();
 
     Array<f64> x(Array<f64>::from(x0, alloc));
+    if (has_bounds) {
+        for (usize j = 0; j < n; ++j) {
+            if (!lb.empty() && is_finite(lb[j]) && x[j] < lb[j]) x[j] = lb[j];
+            if (!ub.empty() && is_finite(ub[j]) && x[j] > ub[j]) x[j] = ub[j];
+        }
+    }
+
     Array<f64> F(alloc);
+    Array<f64> J(n, salloc);
     usize fcount = 0;
 
-    if (!fn(x.as_ref(), F)) return ErrorCode::Cancelled;
+    auto eval_f = [&](ArrayRef<f64> xv, Array<f64>& f_out) -> bool {
+        if (!fn.empty()) return fn(xv, f_out);
+        Array<f64> j_tmp(salloc);
+        return opts.jac_fn(xv, f_out, j_tmp);
+    };
+
+    if (!eval_f(x.as_ref(), F)) return ErrorCode::Cancelled;
     ++fcount;
     const usize m = F.size();
     if (m == 0 || !all_finite(F.as_ref())) return ErrorCode::InvalidArgument;
@@ -631,15 +683,18 @@ Result<ResidualResult> levenberg_marquardt(ResidualFn fn, ArrayRef<f64> x0, cons
     const f64 hstep = opts.central_diff ? keel::cbrt(Limits<f64>::kEpsilon)
                                         : keel::sqrt(Limits<f64>::kEpsilon);
 
-    Array<f64> J(m * n, salloc);
+    J.resize(m * n);
     Array<f64> A(n * n, salloc);
     Array<f64> H(n * n, salloc);
     Array<f64> g(n, salloc);
     Array<f64> neg_g(n, salloc);
+    Array<f64> neg_F(m, salloc);
     Array<f64> dx(n, salloc);
     Array<f64> xp(n, salloc);
     Array<f64> xm(n, salloc);
     Array<f64> xn(n, salloc);
+    Array<f64> lbd(lb.empty() ? 0 : n, salloc);
+    Array<f64> ubd(ub.empty() ? 0 : n, salloc);
     Array<f64> Fp(salloc);
     Array<f64> Fm(salloc);
     Array<f64> Fn(salloc);
@@ -647,29 +702,24 @@ Result<ResidualResult> levenberg_marquardt(ResidualFn fn, ArrayRef<f64> x0, cons
     if (opts.central_diff) Fm.reserve(m);
     Fn.reserve(m);
 
-    usize iterations = 0;
-    i32 exitflag = 1;
-
-    for (usize iter = 1; iter <= as<usize>(opts.max_iter); ++iter) {
-        if (!opts.central_diff && nrm < opts.res_tol) {
-            exitflag = 1;
-            break;
+    bool jac_current = false;
+    auto eval_jac = [&]() -> Error {
+        if (!opts.jac_fn.empty()) {
+            Array<f64> f_cur(salloc);
+            if (!opts.jac_fn(x.as_ref(), f_cur, J)) return ErrorCode::Cancelled;
+            if (J.size() != m * n || !all_finite(J.as_ref())) return ErrorCode::InvalidArgument;
+            jac_current = true;
+            return Error::ok();
         }
-        if (opts.central_diff && opts.res_tol > 0.0 && nrm < opts.res_tol) {
-            exitflag = 1;
-            break;
-        }
-
         for (usize j = 0; j < n; ++j) {
             xp[j] = x[j];
             if (opts.central_diff) xm[j] = x[j];
         }
-
         for (usize j = 0; j < n; ++j) {
             const f64 h = hstep * keel::max(keel::abs(x[j]), 1.0);
             xp[j] = x[j] + h;
             Fp.clear();
-            if (!fn(xp.as_ref(), Fp)) return ErrorCode::Cancelled;
+            if (!eval_f(xp.as_ref(), Fp)) return ErrorCode::Cancelled;
             ++fcount;
             xp[j] = x[j];
             if (Fp.size() != m || !all_finite(Fp.as_ref())) return ErrorCode::InvalidArgument;
@@ -678,7 +728,7 @@ Result<ResidualResult> levenberg_marquardt(ResidualFn fn, ArrayRef<f64> x0, cons
             if (opts.central_diff) {
                 xm[j] = x[j] - h;
                 Fm.clear();
-                if (!fn(xm.as_ref(), Fm)) return ErrorCode::Cancelled;
+                if (!eval_f(xm.as_ref(), Fm)) return ErrorCode::Cancelled;
                 ++fcount;
                 xm[j] = x[j];
                 if (Fm.size() != m || !all_finite(Fm.as_ref())) return ErrorCode::InvalidArgument;
@@ -689,6 +739,28 @@ Result<ResidualResult> levenberg_marquardt(ResidualFn fn, ArrayRef<f64> x0, cons
                 for (usize i = 0; i < m; ++i) col[i] = (Fp[i] - F[i]) * inv_h;
             }
         }
+        jac_current = true;
+        return Error::ok();
+    };
+
+    usize iterations = 0;
+    i32 exitflag = 1;
+
+    for (usize iter = 1; iter <= as<usize>(opts.max_iter); ++iter) {
+        if (opts.func_tol >= 0.0 && 0.5 * nrm2 <= opts.func_tol) {
+            exitflag = 1;
+            break;
+        }
+        if (!opts.central_diff && nrm < opts.res_tol) {
+            exitflag = 1;
+            break;
+        }
+        if (opts.central_diff && opts.res_tol > 0.0 && nrm < opts.res_tol) {
+            exitflag = 1;
+            break;
+        }
+
+        KEEL_TRY(eval_jac());
 
         KEEL_TRY(linalg::gemm(MatRef<f64>(J.as_ref(), m, n), linalg::MatrixTranspose::Trans,
                               MatRef<f64>(J.as_ref(), m, n), linalg::MatrixTranspose::NoTrans, 1.0,
@@ -696,31 +768,66 @@ Result<ResidualResult> levenberg_marquardt(ResidualFn fn, ArrayRef<f64> x0, cons
         KEEL_TRY(linalg::gemv(MatRef<f64>(J.as_ref(), m, n), linalg::MatrixTranspose::Trans,
                               F.as_ref(), 1.0, 0.0, g.as_mut_ref()));
 
-        if (opts.central_diff && linalg::amax(g.as_ref()) <= opts.grad_tol * (1.0 + nrm)) {
+        if (opts.central_diff && !has_bounds &&
+            linalg::amax(g.as_ref()) <= opts.grad_tol * (1.0 + nrm)) {
             exitflag = 1;
             break;
         }
 
         for (usize j = 0; j < n; ++j) neg_g[j] = -g[j];
+        if (has_bounds) {
+            for (usize j = 0; j < lbd.size(); ++j) {
+                lbd[j] = is_finite(lb[j]) ? (lb[j] - x[j]) : lb[j];
+            }
+            for (usize j = 0; j < ubd.size(); ++j) {
+                ubd[j] = is_finite(ub[j]) ? (ub[j] - x[j]) : ub[j];
+            }
+        }
 
         bool accepted = false;
         for (i32 tries = 0; tries < opts.max_tries; ++tries) {
-            for (usize idx = 0; idx < n * n; ++idx) H[idx] = A[idx];
+            bool step_ok = false;
+            if (!has_bounds && opts.pure_newton_first && tries == 0 && m == n) {
+                for (usize i = 0; i < m; ++i) neg_F[i] = -F[i];
+                if (linalg::solve(MatRef<f64>(J.as_ref(), m, n), neg_F.as_ref(), dx.as_mut_ref(),
+                                  salloc)
+                        .is_ok() &&
+                    all_finite(dx.as_ref())) {
+                    step_ok = true;
+                }
+            }
+            if (!step_ok) {
+                for (usize idx = 0; idx < n * n; ++idx) H[idx] = A[idx];
+                for (usize j = 0; j < n; ++j) {
+                    H[j + j * n] += lambda * keel::max(A[j + j * n], 1e-12);
+                }
+                if (has_bounds) {
+                    const auto qp = quadprog(MatRef<f64>(H.as_ref(), n, n), g.as_ref(), {}, {}, {},
+                                             {}, lbd.as_ref(), ubd.as_ref(), QpOptions{}, salloc);
+                    if (!qp.is_ok() || qp->exitflag == -2 || !all_finite(qp->x.as_ref())) {
+                        lambda *= 10.0;
+                        continue;
+                    }
+                    for (usize j = 0; j < n; ++j) dx[j] = qp->x[j];
+                } else {
+                    const Error solve_err = linalg::solve(MatRef<f64>(H.as_ref(), n, n),
+                                                          neg_g.as_ref(), dx.as_mut_ref(), salloc);
+                    if (!solve_err.is_ok() || !all_finite(dx.as_ref())) {
+                        lambda *= 10.0;
+                        continue;
+                    }
+                }
+            }
+
             for (usize j = 0; j < n; ++j) {
-                H[j + j * n] += lambda * keel::max(A[j + j * n], 1e-12);
+                f64 xnj = x[j] + dx[j];
+                if (!lb.empty() && is_finite(lb[j]) && xnj < lb[j]) xnj = lb[j];
+                if (!ub.empty() && is_finite(ub[j]) && xnj > ub[j]) xnj = ub[j];
+                xn[j] = xnj;
+                dx[j] = xnj - x[j];
             }
-
-            const Error solve_err =
-                linalg::solve(MatRef<f64>(H.as_ref(), n, n), neg_g.as_ref(), dx.as_mut_ref(),
-                              salloc);
-            if (!solve_err.is_ok() || !all_finite(dx.as_ref())) {
-                lambda *= 10.0;
-                continue;
-            }
-
-            for (usize j = 0; j < n; ++j) xn[j] = x[j] + dx[j];
             Fn.clear();
-            if (!fn(xn.as_ref(), Fn)) return ErrorCode::Cancelled;
+            if (!eval_f(xn.as_ref(), Fn)) return ErrorCode::Cancelled;
             ++fcount;
             if (Fn.size() != m) return ErrorCode::InvalidArgument;
 
@@ -738,6 +845,7 @@ Result<ResidualResult> levenberg_marquardt(ResidualFn fn, ArrayRef<f64> x0, cons
                 nrm2 = nn2;
                 lambda = opts.central_diff ? keel::max(lambda * 0.3, 1e-15)
                                            : keel::max(lambda * 0.4, 1e-14);
+                jac_current = false;
                 accepted = true;
                 break;
             }
@@ -746,7 +854,9 @@ Result<ResidualResult> levenberg_marquardt(ResidualFn fn, ArrayRef<f64> x0, cons
 
         iterations = iter;
         if (!accepted) {
-            if (opts.central_diff) {
+            if (has_bounds) {
+                exitflag = 1;
+            } else if (opts.central_diff) {
                 exitflag = (linalg::amax(g.as_ref()) <= 1e-6 * (1.0 + nrm)) ? 1 : 0;
             } else {
                 exitflag = (nrm < 1e-6) ? 1 : 0;
@@ -755,12 +865,14 @@ Result<ResidualResult> levenberg_marquardt(ResidualFn fn, ArrayRef<f64> x0, cons
         }
 
         if (linalg::nrm2(dx.as_ref()) < opts.step_tol * (1.0 + linalg::nrm2(x.as_ref()))) {
-            exitflag = (!opts.central_diff && nrm >= 1e-6) ? 0 : 1;
+            exitflag = (!opts.central_diff && !has_bounds && nrm >= 1e-6) ? 0 : 1;
             break;
         }
 
         if (iter == as<usize>(opts.max_iter)) {
-            if (opts.central_diff) {
+            if (has_bounds) {
+                exitflag = 1;
+            } else if (opts.central_diff) {
                 exitflag = (linalg::amax(g.as_ref()) <= opts.grad_tol * (1.0 + nrm)) ? 1 : 0;
             } else {
                 exitflag = (nrm < 1e-6) ? 1 : 0;
@@ -768,7 +880,50 @@ Result<ResidualResult> levenberg_marquardt(ResidualFn fn, ArrayRef<f64> x0, cons
         }
     }
 
-    return ResidualResult(keel::move(x), keel::move(F), nrm2, iterations, fcount, exitflag);
+    if (!jac_current) {
+        KEEL_TRY(eval_jac());
+    }
+
+    ResidualResult out(keel::move(x), keel::move(F), nrm2, iterations, fcount, exitflag);
+    out.jacobian = Array<f64>::from(J.as_ref(), alloc);
+    out.lambda = Multipliers(alloc);
+    out.lambda.lower.assign(n, 0.0);
+    out.lambda.upper.assign(n, 0.0);
+    if (has_bounds) {
+        KEEL_TRY(linalg::gemm(MatRef<f64>(out.jacobian.as_ref(), m, n),
+                              linalg::MatrixTranspose::Trans,
+                              MatRef<f64>(out.jacobian.as_ref(), m, n),
+                              linalg::MatrixTranspose::NoTrans, 1.0, 0.0,
+                              MutMatRef<f64>(A.as_mut_ref(), n, n)));
+        KEEL_TRY(linalg::gemv(MatRef<f64>(out.jacobian.as_ref(), m, n),
+                              linalg::MatrixTranspose::Trans, out.residual.as_ref(), 1.0, 0.0,
+                              g.as_mut_ref()));
+        for (usize j = 0; j < n; ++j) A[j + j * n] += 1e-12;
+        for (usize j = 0; j < lbd.size(); ++j) {
+            lbd[j] = is_finite(lb[j]) ? (lb[j] - out.x[j]) : lb[j];
+        }
+        for (usize j = 0; j < ubd.size(); ++j) {
+            ubd[j] = is_finite(ub[j]) ? (ub[j] - out.x[j]) : ub[j];
+        }
+        const auto qp = quadprog(MatRef<f64>(A.as_ref(), n, n), g.as_ref(), {}, {}, {}, {},
+                                 lbd.as_ref(), ubd.as_ref(), QpOptions{}, alloc);
+        if (qp.is_ok()) {
+            out.lambda.lower = Array<f64>::from(qp->lambda.lower.as_ref(), alloc);
+            out.lambda.upper = Array<f64>::from(qp->lambda.upper.as_ref(), alloc);
+        }
+    }
+    return out;
+}
+
+Result<ResidualResult> levenberg_marquardt(ResidualFn fn, ArrayRef<f64> x0, const LmOptions& opts,
+                                           Allocator* alloc) {
+    return levenberg_marquardt_impl(fn, x0, {}, {}, false, opts, alloc);
+}
+
+Result<ResidualResult> levenberg_marquardt(ResidualFn fn, ArrayRef<f64> x0, ArrayRef<f64> lb,
+                                           ArrayRef<f64> ub, const LmOptions& opts,
+                                           Allocator* alloc) {
+    return levenberg_marquardt_impl(fn, x0, lb, ub, !lb.empty() || !ub.empty(), opts, alloc);
 }
 
 } // namespace stem::optim

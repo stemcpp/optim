@@ -28,7 +28,10 @@ using ScalarFn = FunctionRef<f64(f64)>;
 using VectorFn = FunctionRef<f64(ArrayRef<f64>)>;
 using GradFn = FunctionRef<bool(ArrayRef<f64> x, MutArrayRef<f64> grad_out)>;
 using ResidualFn = FunctionRef<bool(ArrayRef<f64> x, Array<f64>& f_out)>;
+using ResidualJacFn = FunctionRef<bool(ArrayRef<f64> x, Array<f64>& f_out, Array<f64>& J_out)>;
 using NonlconFn = FunctionRef<bool(ArrayRef<f64> x, Array<f64>& c_out, Array<f64>& ceq_out)>;
+using NonlconJacFn = FunctionRef<bool(ArrayRef<f64> x, Array<f64>& c_out, Array<f64>& ceq_out,
+                                      Array<f64>& Jc_out, Array<f64>& Jceq_out)>;
 
 struct BracketResult {
     f64 a = 0.0;
@@ -53,15 +56,33 @@ struct OptimStats {
     i32 exitflag = 1;
 };
 
+struct Multipliers {
+    Array<f64> ineqlin;
+    Array<f64> eqlin;
+    Array<f64> ineqnonlin;
+    Array<f64> eqnonlin;
+    Array<f64> lower;
+    Array<f64> upper;
+
+    Multipliers() noexcept = default;
+    explicit Multipliers(Allocator* alloc) noexcept
+        : ineqlin(alloc), eqlin(alloc), ineqnonlin(alloc),
+          eqnonlin(alloc), lower(alloc), upper(alloc) {}
+};
+
 struct VectorResult {
     Array<f64> x;
     f64 fval = 0.0;
     i32 iterations = 0;
     usize func_count = 0;
     i32 exitflag = 1;
+    Array<f64> grad;
+    Array<f64> hessian;
+    Multipliers lambda;
 
     VectorResult() noexcept = default;
-    explicit VectorResult(Allocator* alloc) noexcept : x(alloc) {}
+    explicit VectorResult(Allocator* alloc) noexcept
+        : x(alloc), grad(alloc), hessian(alloc), lambda(alloc) {}
     VectorResult(Array<f64> x_in, f64 fval_in, i32 iterations_in, usize func_count_in = 0,
                  i32 exitflag_in = 1) noexcept
         : x(keel::move(x_in)), fval(fval_in), iterations(iterations_in),
@@ -75,9 +96,12 @@ struct ResidualResult {
     usize iterations = 0;
     usize func_count = 0;
     i32 exitflag = 1;
+    Array<f64> jacobian;
+    Multipliers lambda;
 
     ResidualResult() noexcept = default;
-    explicit ResidualResult(Allocator* alloc) noexcept : x(alloc), residual(alloc) {}
+    explicit ResidualResult(Allocator* alloc) noexcept
+        : x(alloc), residual(alloc), jacobian(alloc), lambda(alloc) {}
     ResidualResult(Array<f64> x_in, Array<f64> residual_in, f64 resnorm_in, usize iterations_in,
                    usize func_count_in = 0, i32 exitflag_in = 1) noexcept
         : x(keel::move(x_in)), residual(keel::move(residual_in)), resnorm(resnorm_in),
@@ -107,6 +131,9 @@ struct LmOptions {
     f64 lambda0 = 1e-2;
     i32 max_iter = 400;
     i32 max_tries = 25;
+    f64 func_tol = -1.0;            ///< Optional MATLAB FunctionTolerance (0.5*||F||^2 <= func_tol).
+    bool pure_newton_first = false; ///< Try undamped Gauss-Newton/Newton step first when square & unbounded.
+    ResidualJacFn jac_fn = {};      ///< Optional analytic residual + col-major Jacobian callback.
 };
 
 struct QpOptions {
@@ -125,6 +152,10 @@ struct SqpOptions {
     f64 merit_penalty = 100.0;
     i32 max_iter = 200;
     i32 max_ls_iter = 40;
+    f64 grad_tol = 1e-7;
+    f64 con_tol = 1e-6;
+    GradFn grad = {};
+    NonlconJacFn nonlcon_jac = {};
 };
 
 /// Expand an interval outward from `x0` until a sign change is found.
@@ -172,6 +203,19 @@ struct SqpOptions {
 [[nodiscard]] Result<ResidualResult> levenberg_marquardt(ResidualFn fn, ArrayRef<f64> x0,
                                                          const LmOptions& opts = {},
                                                          Allocator* alloc = nullptr);
+
+/// Box-constrained nonlinear least-squares solver (`lb <= x <= ub`).
+[[nodiscard]] Result<ResidualResult> levenberg_marquardt(ResidualFn fn, ArrayRef<f64> x0,
+                                                         ArrayRef<f64> lb, ArrayRef<f64> ub,
+                                                         const LmOptions& opts = {},
+                                                         Allocator* alloc = nullptr);
+
+/// Constrained linear least squares: min 0.5*||C*x - d||_2^2 s.t. A*x <= b, Aeq*x = beq, lb <= x <= ub.
+[[nodiscard]] Result<ResidualResult> lsqlin(MatRef<f64> C, ArrayRef<f64> d, MatRef<f64> A = {},
+                                            ArrayRef<f64> b = {}, MatRef<f64> Aeq = {},
+                                            ArrayRef<f64> beq = {}, ArrayRef<f64> lb = {},
+                                            ArrayRef<f64> ub = {}, const QpOptions& opts = {},
+                                            Allocator* alloc = nullptr);
 
 /// Strictly-convex quadratic program: min 0.5*x'*H*x + f'*x s.t. A*x <= b, Aeq*x = beq, lb <= x <= ub.
 [[nodiscard]] Result<VectorResult> quadprog(MatRef<f64> H, ArrayRef<f64> f, MatRef<f64> A = {},
