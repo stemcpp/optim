@@ -23,10 +23,6 @@ namespace {
     return false;
 }
 
-[[nodiscard]] bool has_nan_mat(MatRef<f64> m) noexcept {
-    return has_nan(m.flat());
-}
-
 [[nodiscard]] f64 compute_feas_violation(ArrayRef<f64> x, MatRef<f64> A, ArrayRef<f64> b,
                                          MatRef<f64> Aeq, ArrayRef<f64> beq, ArrayRef<f64> lb,
                                          ArrayRef<f64> ub, Allocator* salloc) {
